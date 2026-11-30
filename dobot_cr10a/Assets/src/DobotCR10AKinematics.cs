@@ -43,6 +43,27 @@ public static class DobotCR10AKinematics
         }
     }
 
+    /// <summary>
+    /// Nhánh nghiệm IK ưu tiên do người dùng chọn gần nhất (ví dụ: "Vai Phải, Cổ tay Úp, Khuỷu Dưới").
+    /// Khi được thiết lập, SolveTcpPose tự động đưa nhánh này lên đầu danh sách (index 0) nếu hợp lệ.
+    /// </summary>
+    public static string PreferredBranchName = "";
+
+    public static IKSolution SelectPreferredSolution(List<IKSolution> solutions, string overrideBranchName = null)
+    {
+        if (solutions == null || solutions.Count == 0) return null;
+        string targetBranch = !string.IsNullOrEmpty(overrideBranchName) ? overrideBranchName : PreferredBranchName;
+        if (!string.IsNullOrEmpty(targetBranch))
+        {
+            for (int i = 0; i < solutions.Count; i++)
+            {
+                if (string.Equals(solutions[i].branchName, targetBranch, StringComparison.Ordinal))
+                    return solutions[i];
+            }
+        }
+        return solutions[0];
+    }
+
     // =========================================================================
     // 1. BẢNG THÔNG SỐ DENAVIT - HARTENBERG (STANDARD D-H) CỦA DOBOT CR10A (mm & rad)
     // =========================================================================
@@ -70,6 +91,174 @@ public static class DobotCR10AKinematics
 
     // Trọng số lựa chọn nghiệm tối ưu theo báo cáo (ưu tiên ổn định khớp 1, 2)
     private static readonly double[] JointWeights = { 1.2, 1.2, 1.0, 0.8, 0.8, 0.5 };
+
+    // Giới hạn cơ khí 6 khớp Dobot CR10A (Datasheet: J1/J2/J4/J5/J6 = ±360°, J3 = ±160°)
+    public static readonly double[] JointMinDeg = { -360.0, -360.0, -160.0, -360.0, -360.0, -360.0 };
+    public static readonly double[] JointMaxDeg = {  360.0,  360.0,  160.0,  360.0,  360.0,  360.0 };
+
+    /// <summary>
+    /// Kiểm tra bộ 6 góc khớp (độ) có nằm trong giới hạn cơ khí Dobot CR10A hay không.
+    /// </summary>
+    public static bool IsWithinJointLimits(double[] jointsDeg, out int violatedJointIndex, out double violatedAngleDeg)
+    {
+        violatedJointIndex = -1;
+        violatedAngleDeg = 0.0;
+        if (jointsDeg == null || jointsDeg.Length < 6) return false;
+        for (int i = 0; i < 6; i++)
+        {
+            if (jointsDeg[i] < JointMinDeg[i] || jointsDeg[i] > JointMaxDeg[i])
+            {
+                violatedJointIndex = i;
+                violatedAngleDeg = jointsDeg[i];
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public static bool IsWithinJointLimits(float[] jointsDeg, out int violatedJointIndex, out float violatedAngleDeg)
+    {
+        violatedJointIndex = -1;
+        violatedAngleDeg = 0f;
+        if (jointsDeg == null || jointsDeg.Length < 6) return false;
+        for (int i = 0; i < 6; i++)
+        {
+            if (jointsDeg[i] < JointMinDeg[i] || jointsDeg[i] > JointMaxDeg[i])
+            {
+                violatedJointIndex = i;
+                violatedAngleDeg = jointsDeg[i];
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Tính tọa độ 3D của toàn bộ các khớp [Base, J1/J2, J3, J4, J5, Flange, TCP] trong hệ Robot Global (mm)
+    /// để kiểm tra va chạm 3D thực tế giữa toàn bộ cánh tay robot với bàn thao tác / khuôn / phôi.
+    /// </summary>
+    public static Vector3[] ForwardAllJointPositionsRobotMm(
+        float[] jointsRad,
+        double dtoolMm = D_TOOL_DEFAULT,
+        double toolOffsetX = 0.0,
+        double toolOffsetY = 0.0)
+    {
+        Vector3[] pts = new Vector3[7];
+        pts[0] = Vector3.zero;
+        if (jointsRad == null || jointsRad.Length < 6) return pts;
+
+        double[,] m1 = DhMatrix(jointsRad[0], D1, 0.0, Math.PI / 2.0);
+        double[,] m2 = DhMatrix(jointsRad[1] + Math.PI / 2.0, D2, A2, 0.0);
+        double[,] m3 = DhMatrix(jointsRad[2], D3, A3, 0.0);
+        double[,] m4 = DhMatrix(jointsRad[3] - Math.PI / 2.0, D4, 0.0, -Math.PI / 2.0);
+        double[,] m5 = DhMatrix(jointsRad[4], D5, 0.0, Math.PI / 2.0);
+        double[,] m6 = DhMatrix(jointsRad[5], D6, 0.0, 0.0);
+
+        double[,] t1 = m1;
+        double[,] t2 = Multiply4(t1, m2);
+        double[,] t3 = Multiply4(t2, m3);
+        double[,] t4 = Multiply4(t3, m4);
+        double[,] t5 = Multiply4(t4, m5);
+        double[,] t6 = Multiply4(t5, m6);
+
+        // Chuyển DH -> Robot Global Unity (X_u = -X_dh, Y_u = Y_dh, Z_u = Z_dh)
+        pts[1] = new Vector3((float)-t1[0, 3], (float)t1[1, 3], (float)t1[2, 3]);
+        pts[2] = new Vector3((float)-t2[0, 3], (float)t2[1, 3], (float)t2[2, 3]);
+        pts[3] = new Vector3((float)-t3[0, 3], (float)t3[1, 3], (float)t3[2, 3]);
+        pts[4] = new Vector3((float)-t4[0, 3], (float)t4[1, 3], (float)t4[2, 3]);
+        pts[5] = new Vector3((float)-t6[0, 3], (float)t6[1, 3], (float)t6[2, 3]);
+
+        double tcpX_dh = t6[0, 3] + toolOffsetX * t6[0, 0] + toolOffsetY * t6[0, 1] + dtoolMm * t6[0, 2];
+        double tcpY_dh = t6[1, 3] + toolOffsetX * t6[1, 0] + toolOffsetY * t6[1, 1] + dtoolMm * t6[1, 2];
+        double tcpZ_dh = t6[2, 3] + toolOffsetX * t6[2, 0] + toolOffsetY * t6[2, 1] + dtoolMm * t6[2, 2];
+        pts[6] = new Vector3((float)-tcpX_dh, (float)tcpY_dh, (float)tcpZ_dh);
+
+        return pts;
+    }
+
+    /// <summary>
+    /// Xây dựng góc định hướng 6-DOF chuẩn (Roll, Pitch, Yaw độ) từ Vector Pháp Tuyến Bề Mặt 3D (hệ Robot)
+    /// và hướng tiếp tuyến quỹ đạo:
+    /// - Trục Z đầu súng z_tool = -normal (vuông góc thẳng vào mặt vải 3D)
+    /// - Giới hạn góc nghiêng tối đa so với trục đứng <= maxTiltDeg (ràng buộc θ <= θ_max)
+    /// - Trục X trực giao hóa theo hướng di chuyển / ống quần.
+    /// </summary>
+    public static Vector3 SurfaceNormalToRobotRpyDeg(Vector3 surfaceNormalRobot, Vector3 pathTangentRobot, float maxTiltDeg = 30f, Vector3? referenceUpRobot = null)
+    {
+        Vector3 n = surfaceNormalRobot.sqrMagnitude > 1e-6f ? surfaceNormalRobot.normalized : Vector3.forward;
+        Vector3 refUp = referenceUpRobot.HasValue && referenceUpRobot.Value.sqrMagnitude > 1e-6f
+            ? referenceUpRobot.Value.normalized
+            : new Vector3(0f, 0f, 1f);
+
+        // Giới hạn góc nghiêng của pháp tuyến so với trục chuẩn <= maxTiltDeg
+        float tiltAngle = Vector3.Angle(n, refUp);
+        if (tiltAngle > maxTiltDeg && maxTiltDeg > 0.1f)
+        {
+            Vector3 rotAxis = Vector3.Cross(refUp, n);
+            if (rotAxis.sqrMagnitude > 1e-6f)
+            {
+                n = Quaternion.AngleAxis(maxTiltDeg, rotAxis.normalized) * refUp;
+                n.Normalize();
+            }
+        }
+
+        // Chuyển n từ Robot Unity (X_u, Y_u, Z_u) sang DH Robotics (X_dh = -X_u, Y_dh = Y_u, Z_dh = Z_u)
+        Vector3 nDh = new Vector3(-n.x, n.y, n.z).normalized;
+        Vector3 zTool = -nDh; // trục phun cắm vào bề mặt
+
+        // Đầu phun đối xứng tròn xoay quanh trục zTool:
+        // Giữ trục tham chiếu X cố định (1, 0, 0) trong hệ DH (trùng quy ước Roll=180°, Pitch=0°, Yaw=0° khi súng thẳng đứng)
+        // thay vì bám theo vector tiếp tuyến pathTangentRobot (vốn đảo 90°–180° tại mọi góc vuông / điểm quay đầu Zigzag gây giật J6!).
+        Vector3 tDh = Vector3.right;
+        Vector3 yTool = Vector3.Cross(zTool, tDh);
+        if (yTool.sqrMagnitude < 1e-5f)
+        {
+            yTool = Vector3.Cross(zTool, Vector3.up);
+        }
+        yTool.Normalize();
+        Vector3 xTool = Vector3.Cross(yTool, zTool).normalized;
+
+        // Trích xuất Tait-Bryan Z-Y-X (Roll, Pitch, Yaw) từ ma trận Rdh = [xTool, yTool, zTool]
+        double r11 = xTool.x, r21 = xTool.y, r31 = xTool.z;
+        double r32 = yTool.z, r33 = zTool.z;
+
+        double pitch = Math.Atan2(-r31, Math.Sqrt(r11 * r11 + r21 * r21));
+        double roll, yaw;
+        if (Math.Abs(Math.Cos(pitch)) > 1e-5)
+        {
+            roll = Math.Atan2(r32, r33);
+            yaw = Math.Atan2(r21, r11);
+        }
+        else
+        {
+            roll = Math.Atan2(-yTool.y, yTool.x);
+            yaw = 0.0;
+        }
+
+        return new Vector3(
+            (float)(roll * 180.0 / Math.PI),
+            (float)(pitch * 180.0 / Math.PI),
+            (float)(yaw * 180.0 / Math.PI)
+        );
+    }
+
+    /// <summary>
+    /// Trích xuất vector trục phun z_tool (đơn vị, trong hệ Robot Global) từ góc (Roll, Pitch, Yaw độ)
+    /// </summary>
+    public static Vector3 RpyToSprayAxisRobot(float rollDeg, float pitchDeg, float yawDeg)
+    {
+        double cr = Math.Cos(rollDeg * Math.PI / 180.0), sr = Math.Sin(rollDeg * Math.PI / 180.0);
+        double cp = Math.Cos(pitchDeg * Math.PI / 180.0), sp = Math.Sin(pitchDeg * Math.PI / 180.0);
+        double cy = Math.Cos(yawDeg * Math.PI / 180.0), sy = Math.Sin(yawDeg * Math.PI / 180.0);
+
+        // Cột 3 (z6) của ma trận R_dh = Rz * Ry * Rx
+        double zDhX = cy * sp * cr + sy * sr;
+        double zDhY = sy * sp * cr - cy * sr;
+        double zDhZ = cp * cr;
+
+        // Chuyển DH -> Robot Global Unity: X_u = -X_dh
+        return new Vector3((float)-zDhX, (float)zDhY, (float)zDhZ).normalized;
+    }
 
     // =========================================================================
     // 2. BÀI TOÁN ĐỘNG HỌC THUẬN (FORWARD KINEMATICS - FK)
@@ -202,33 +391,63 @@ public static class DobotCR10AKinematics
              targetUnityPositionMm.z
         };
 
-        // Thuật toán tiếp cận thích ứng (Adaptive Approach Angle) nếu được bật
-        if (useAdaptiveTilt)
-        {
-            double r = Math.Sqrt(PtargetDH[0] * PtargetDH[0] + PtargetDH[1] * PtargetDH[1]);
-            if (r > 680.0)
-            {
-                double[] tiltCandidates = { 0.0, 10.0, 18.0, 25.0, maxTiltDeg };
-                foreach (double tiltDeg in tiltCandidates)
-                {
-                    double alpha = tiltDeg * Math.PI / 180.0;
-                    double[,] RdhTilt = (double[,])Rdh.Clone();
-                    double sinA = Math.Sin(alpha);
-                    double cosA = Math.Cos(alpha);
-                    // z6 nghiêng về phía tâm đế
-                    double z6x = (PtargetDH[0] / r) * sinA;
-                    double z6y = (PtargetDH[1] / r) * sinA;
-                    double z6z = -cosA;
-                    RdhTilt[0, 2] = z6x; RdhTilt[1, 2] = z6y; RdhTilt[2, 2] = z6z;
+        // 2. Luôn thử giải chính xác đúng góc hướng RPY yêu cầu trước
+        List<IKSolution> exactSols = SolveInternal(PtargetDH, Rdh, currentJointsRad, dtoolMm, toolOffsetX, toolOffsetY);
+        if (exactSols.Count > 0 || !useAdaptiveTilt)
+            return exactSols;
 
-                    List<IKSolution> candidateSols = SolveInternal(PtargetDH, RdhTilt, currentJointsRad, dtoolMm, toolOffsetX, toolOffsetY);
-                    if (candidateSols.Count > 0)
-                        return candidateSols;
+        // 3. Nếu góc yêu cầu không có nghiệm và useAdaptiveTilt = true -> nghiêng trục z6 về phía tâm đế để cứu điểm xa
+        double r = Math.Sqrt(PtargetDH[0] * PtargetDH[0] + PtargetDH[1] * PtargetDH[1]);
+        if (r > 680.0)
+        {
+            double[] tiltCandidates = { 10.0, 18.0, 25.0, maxTiltDeg };
+            double refXx = Rdh[0, 0], refXy = Rdh[1, 0], refXz = Rdh[2, 0];
+
+            foreach (double tiltDeg in tiltCandidates)
+            {
+                if (tiltDeg <= 0.0 || tiltDeg > maxTiltDeg + 1e-3) continue;
+                double alpha = tiltDeg * Math.PI / 180.0;
+                double sinA = Math.Sin(alpha);
+                double cosA = Math.Cos(alpha);
+
+                // Trục z6 nghiêng về phía tâm đế
+                double z6x = (PtargetDH[0] / r) * sinA;
+                double z6y = (PtargetDH[1] / r) * sinA;
+                double z6z = -cosA;
+
+                // Trực chuẩn hóa Gram-Schmidt để ma trận quay RdhTilt thuộc SO(3) (det = +1)
+                double dot = refXx * z6x + refXy * z6y + refXz * z6z;
+                double x6x = refXx - dot * z6x;
+                double x6y = refXy - dot * z6y;
+                double x6z = refXz - dot * z6z;
+                double xLen = Math.Sqrt(x6x * x6x + x6y * x6y + x6z * x6z);
+                if (xLen < 1e-6)
+                {
+                    x6x = 1.0 - z6x * z6x;
+                    x6y = -z6x * z6y;
+                    x6z = -z6x * z6z;
+                    xLen = Math.Sqrt(x6x * x6x + x6y * x6y + x6z * x6z);
                 }
+                x6x /= xLen; x6y /= xLen; x6z /= xLen;
+
+                double y6x = z6y * x6z - z6z * x6y;
+                double y6y = z6z * x6x - z6x * x6z;
+                double y6z = z6x * x6y - z6y * x6x;
+
+                double[,] RdhTilt = new double[3, 3]
+                {
+                    { x6x, y6x, z6x },
+                    { x6y, y6y, z6y },
+                    { x6z, y6z, z6z }
+                };
+
+                List<IKSolution> candidateSols = SolveInternal(PtargetDH, RdhTilt, currentJointsRad, dtoolMm, toolOffsetX, toolOffsetY);
+                if (candidateSols.Count > 0)
+                    return candidateSols;
             }
         }
 
-        return SolveInternal(PtargetDH, Rdh, currentJointsRad, dtoolMm, toolOffsetX, toolOffsetY);
+        return exactSols;
     }
 
     /// <summary>
@@ -329,9 +548,10 @@ public static class DobotCR10AKinematics
                 }
                 else
                 {
-                    // Trường hợp kỳ dị cổ tay: Khớp 4 và 6 đồng trục, quy ước q6 = 0
-                    q6 = 0.0;
-                    q234 = Math.Atan2(T16[1, 0], T16[0, 0]);
+                    // Trường hợp kỳ dị cổ tay: Khớp 4 và 6 đồng trục -> giữ nguyên góc q6 hiện tại để tránh bước nhảy J6 đột ngột
+                    double sumAngle = Math.Atan2(T16[1, 0], T16[0, 0]);
+                    q6 = (currentJointsRad != null && currentJointsRad.Length >= 6) ? currentJointsRad[5] : 0.0;
+                    q234 = (cos_q5 >= 0.0) ? (sumAngle - q6) : (sumAngle + q6);
                 }
 
                 // 3.4. Bước 4: Giải tích cơ cấu cánh tay phẳng 2R (q2, q3, q4)
@@ -365,6 +585,17 @@ public static class DobotCR10AKinematics
                     double q2 = Math.Atan2(-P14_x, P14_y) - Math.Atan2(K2, K1);
                     double q4 = q234 - q2 - q3;
 
+                    double q6Final = WrapPi(q6);
+                    if (currentJointsRad != null && currentJointsRad.Length >= 6)
+                    {
+                        // Mở cuộn (unwrap) J6 liên tục quanh góc hiện tại trong giới hạn ±359° của Dobot CR10A để không bị nhảy ±360° khi qua ±180°
+                        double unwrapped = currentJointsRad[5] + WrapPi(q6Final - currentJointsRad[5]);
+                        if (Math.Abs(unwrapped) <= 359.0 * Math.PI / 180.0)
+                        {
+                            q6Final = unwrapped;
+                        }
+                    }
+
                     double[] qSol = new double[6]
                     {
                         WrapPi(q1),
@@ -372,8 +603,15 @@ public static class DobotCR10AKinematics
                         WrapPi(q3),
                         WrapPi(q4),
                         WrapPi(q5),
-                        WrapPi(q6)
+                        q6Final
                     };
+
+                    double[] qSolDeg = new double[6];
+                    for (int i = 0; i < 6; i++) qSolDeg[i] = qSol[i] * (180.0 / Math.PI);
+                    if (!IsWithinJointLimits(qSolDeg, out _, out _))
+                    {
+                        continue;
+                    }
 
                     // Kiểm tra sai số FK đối chiếu thực nghiệm
                     double[,] Tcheck = ForwardFlangeDH(qSol);
@@ -418,8 +656,22 @@ public static class DobotCR10AKinematics
             }
         }
 
-        // Sắp xếp các nghiệm theo chi phí tối ưu (nghiệm Q* tốt nhất ở vị trí đầu tiên index 0)
+        // Sắp xếp các nghiệm theo chi phí tối ưu (khoảng cách góc khớp gần currentJointsRad nhất ở index 0)
         solutions.Sort((a, b) => a.selectionCost.CompareTo(b.selectionCost));
+
+        // Khi chưa có góc khớp mồi liên tục (waypoint đầu tiên / giải mới), ưu tiên đưa nhánh người dùng chọn gần nhất lên index 0.
+        // Khi ĐANG bám liên tục (currentJointsRad != null), giữ thứ tự gần curQ nhất để robot KHÔNG bao giờ bị nháy qua lại giữa 2 tư thế!
+        bool hasContinuousSeed = (currentJointsRad != null && currentJointsRad.Length >= 6);
+        if (!hasContinuousSeed && !string.IsNullOrEmpty(PreferredBranchName) && solutions.Count > 1)
+        {
+            int prefIdx = solutions.FindIndex(s => string.Equals(s.branchName, PreferredBranchName, StringComparison.Ordinal));
+            if (prefIdx > 0)
+            {
+                var prefSol = solutions[prefIdx];
+                solutions.RemoveAt(prefIdx);
+                solutions.Insert(0, prefSol);
+            }
+        }
 
         return solutions;
     }
